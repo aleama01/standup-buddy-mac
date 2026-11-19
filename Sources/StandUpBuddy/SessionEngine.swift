@@ -50,6 +50,9 @@ final class SessionEngine: ObservableObject {
     private var unansweredSeconds = 0
     private let hideUnansweredAfter = 120
 
+    /// When a call was last seen going on.
+    private var lastInCall: Date?
+
     private let snoozeMinutes = 5
     /// Away for at least this long counts as a break, so we start a fresh sitting block.
     private let freshStartAfter: TimeInterval = 5 * 60
@@ -58,6 +61,9 @@ final class SessionEngine: ObservableObject {
     var isStretching: Bool { overlay == .stretch }
     var isInCall: Bool { presence.isInCall }
     var currentStep: StretchStep? { stretchSteps.indices.contains(stepIndex) ? stretchSteps[stepIndex] : nil }
+    /// The switch prompt is on screen. Its buttons do nothing otherwise, so a
+    /// double click or a click on a fading panel can't act twice.
+    private var isPromptShown: Bool { awaitingSwitch && overlay == .prompt }
 
     func start() {
         presence.onAway = { [weak self] in self?.wentAway() }
@@ -88,6 +94,7 @@ final class SessionEngine: ObservableObject {
 
     /// "Let's go" on the switch prompt.
     func acceptSwitch() {
+        guard isPromptShown else { return }
         stats.update { $0.switches += 1 }
         if phase == .sitting && Prefs.defaults.bool(forKey: Prefs.stretchOnStand) {
             startStretch(leadsToStanding: true)
@@ -96,7 +103,9 @@ final class SessionEngine: ObservableObject {
         }
     }
 
+    /// From the prompt, or from the menu while a switch is due.
     func snooze() {
+        guard awaitingSwitch, !isStretching else { return }
         stats.update { $0.snoozes += 1 }
         awaitingSwitch = false
         deferredForCall = false
@@ -106,6 +115,7 @@ final class SessionEngine: ObservableObject {
 
     /// Stay in the current position for another full block.
     func skipSwitch() {
+        guard isPromptShown else { return }
         beginPhase(phase)
     }
 
@@ -115,16 +125,19 @@ final class SessionEngine: ObservableObject {
     }
 
     func stretchNow() {
+        guard !isStretching else { return }
         if isPaused { togglePause() }
         startStretch(leadsToStanding: phase == .sitting && awaitingSwitch)
     }
 
     func startStep() {
+        guard isStretching else { return }
         unansweredSeconds = 0
         stepRunning = true
     }
 
     func nextStep() {
+        guard isStretching else { return }
         if stepRunning { stats.update { $0.stretchesDone += 1 } }
         stepRunning = false
         unansweredSeconds = 0
@@ -137,6 +150,7 @@ final class SessionEngine: ObservableObject {
     }
 
     func skipStretch() {
+        guard isStretching else { return }
         stats.update { $0.routinesSkipped += 1 }
         finishStretch()
     }
@@ -185,18 +199,31 @@ final class SessionEngine: ObservableObject {
 
     private func checkIdle() {
         let idleLimit = Double(Prefs.defaults.integer(forKey: Prefs.idleMinutes) * 60)
-        let idle = presence.idleSeconds
+        var idle = presence.idleSeconds
+        // Sitting through a call without touching anything isn't being away:
+        // count idle time from the end of the call at the earliest.
+        if presence.isInCall { lastInCall = Date() }
+        if let lastInCall { idle = min(idle, Date().timeIntervalSince(lastInCall)) }
         // Don't count the user as away while they're stretching away from the keyboard.
         if pauseReason == nil, overlay != .stretch, idleLimit > 0, idle >= idleLimit {
             wentAway(since: Date().addingTimeInterval(-idle))
-        } else if pauseReason == .away, idle < 2 {
+        } else if pauseReason == .away, idle < 2, !presence.isScreenLocked {
+            // Input on the lock screen doesn't count; unlocking does.
             cameBack()
         }
     }
 
     private func refreshCalls() {
         guard Prefs.defaults.bool(forKey: Prefs.respectCalls) else {
-            if deferredForCall { deferredForCall = false; showPrompt() }
+            if presence.isInCall {
+                presence.clearCallState()
+                objectWillChange.send()
+            }
+            if deferredForCall {
+                deferredForCall = false
+                // While paused, resuming shows the prompt instead.
+                if pauseReason == nil { showPrompt() }
+            }
             return
         }
         let wasInCall = presence.isInCall

@@ -13,6 +13,8 @@ final class BuddyPanelController {
     private let panel: BuddyPanel
     private var cancellables: Set<AnyCancellable> = []
     private let margin: CGFloat = 20
+    /// The panel is fading out. Showing it again cancels the fade instead of being ignored.
+    private var isHiding = false
 
     init(engine: SessionEngine) {
         panel = BuddyPanel(
@@ -47,10 +49,13 @@ final class BuddyPanelController {
     }
 
     private func show() {
-        guard !panel.isVisible else { return }
-        reposition()
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
+        guard !panel.isVisible || isHiding else { return }
+        isHiding = false
+        if !panel.isVisible {
+            reposition()
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+        }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
             panel.animator().alphaValue = 1
@@ -58,12 +63,18 @@ final class BuddyPanelController {
     }
 
     private func hide() {
-        guard panel.isVisible else { return }
+        guard panel.isVisible, !isHiding else { return }
+        isHiding = true
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.2
             panel.animator().alphaValue = 0
-        }, completionHandler: { [panel] in
-            panel.orderOut(nil)
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                // Skip if show() was called during the fade.
+                guard let self, self.isHiding else { return }
+                self.isHiding = false
+                self.panel.orderOut(nil)
+            }
         })
     }
 

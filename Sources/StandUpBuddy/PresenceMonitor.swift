@@ -10,14 +10,22 @@ final class PresenceMonitor {
     var onBack: (() -> Void)?
 
     private(set) var isInCall = false
+    /// The timer stays paused while the screen is locked, even if the Mac wakes or the mouse moves.
+    private(set) var isScreenLocked = false
 
     init() {
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onAway?() }
+            MainActor.assumeIsolated {
+                self?.isScreenLocked = true
+                self?.onAway?()
+            }
         }
         distributed.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onBack?() }
+            MainActor.assumeIsolated {
+                self?.isScreenLocked = false
+                self?.onBack?()
+            }
         }
 
         let workspace = NSWorkspace.shared.notificationCenter
@@ -25,7 +33,11 @@ final class PresenceMonitor {
             MainActor.assumeIsolated { self?.onAway?() }
         }
         workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onBack?() }
+            MainActor.assumeIsolated {
+                // Waking to the lock screen isn't being back yet; unlocking is.
+                guard self?.isScreenLocked == false else { return }
+                self?.onBack?()
+            }
         }
     }
 
@@ -36,6 +48,11 @@ final class PresenceMonitor {
 
     func refreshCallState() {
         isInCall = Self.isCameraInUse() || Self.isMicrophoneInUse()
+    }
+
+    /// Call detection was turned off.
+    func clearCallState() {
+        isInCall = false
     }
 
     // MARK: - Camera (CoreMediaIO)
